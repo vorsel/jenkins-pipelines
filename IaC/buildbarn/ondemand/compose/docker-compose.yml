@@ -327,6 +327,8 @@ services:
   dex:
     <<: *bb-image-common
     image: ghcr.io/dexidp/dex:${DEX_IMAGE_TAG}
+    # healthcheck's wget leaves a zombie ssl_client each run, dex as pid 1 doesn't reap
+    init: true
     command: ["dex", "serve", "/etc/dex/dex.yaml"]
     networks:
       # Network alias for the public hostname so that bb-browser and
