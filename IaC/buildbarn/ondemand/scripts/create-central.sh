@@ -491,7 +491,7 @@ preflight() {
   # Both fail loudly here instead.
   local pools_yaml="$COMPOSE_SRC/config/ondemand-pools.yaml"
   python3 - "$pools_yaml" "$NETWORK_ID" ${NETWORK_ID_2:+"$NETWORK_ID_2"} <<'PY'
-import json, subprocess, sys, yaml
+import json, re, subprocess, sys
 
 pools_path, *network_ids = sys.argv[1:]
 
@@ -507,9 +507,11 @@ def useable(ip_range):
 
 # Capacity budget = global.max_total_nodes from ondemand-pools.yaml
 # (the hard cap the scaler enforces; see scaler.py: cfg.global_.max_total_nodes).
+# runs on the laptop, which may have no pyyaml; the key is a plain
+# two-space-indented scalar under global:, a regex is enough
 with open(pools_path) as fh:
-    pools = yaml.safe_load(fh) or {}
-max_total = int((pools.get("global") or {}).get("max_total_nodes", 0))
+    m = re.search(r"^  max_total_nodes:\s*(\d+)", fh.read(), re.M)
+max_total = int(m.group(1)) if m else 0
 
 # A network never holds more than NETWORK_CAP servers, so its IP space only
 # has to cover that much, with 1.5x headroom for the central + decommission
