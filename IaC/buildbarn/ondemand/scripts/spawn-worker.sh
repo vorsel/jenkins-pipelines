@@ -193,7 +193,10 @@ preflight() {
   CENTRAL_JSON=$(hcloud server describe "$CENTRAL_NAME" -o json 2>/dev/null) \
     || die "central server '$CENTRAL_NAME' not found — run create-central.sh first"
   CENTRAL_PUBLIC_IP=$(jq -r '.public_net.ipv4.ip // empty' <<<"$CENTRAL_JSON")
-  CENTRAL_PRIVATE_IP=$(jq -r '.private_net[0].ip // empty' <<<"$CENTRAL_JSON")
+  # The central's address ON $NETWORK_ID (it may sit on several networks, e.g.
+  # NETWORK_ID_2 in create-central.sh); the worker dials it over that network.
+  CENTRAL_PRIVATE_IP=$(jq -r --argjson n "$NETWORK_ID" \
+    '.private_net[]? | select(.network == $n) | .ip // empty' <<<"$CENTRAL_JSON")
   [[ -n "$CENTRAL_PUBLIC_IP"  ]] || die "central has no public IPv4"
   [[ -n "$CENTRAL_PRIVATE_IP" ]] || die "central has no private IP on network $NETWORK_ID"
   ok "central at public=$CENTRAL_PUBLIC_IP private=$CENTRAL_PRIVATE_IP"

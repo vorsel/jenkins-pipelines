@@ -495,6 +495,26 @@ rebuild, PSMDB release EOL). Per-pool fields:
 The scaler **refuses to spawn** if `global.max_total_nodes` is reached, so
 it can never cost-balloon beyond the hard cap set in the YAML.
 
+### Second worker network (>100 servers)
+
+Hetzner caps a private network at 100 attached servers (central and test boxes
+included); extra subnets share that cap, so past ~97 workers creates fail with
+`resources per network limit reached`. To grow past it, add a second network:
+
+1. `hcloud network create` a non-overlapping CIDR (e.g. `10.30.247.0/24`) and
+   add subnets (two /25s, same as the first network).
+2. Set `NETWORK_ID_2=<id>` in `cluster.env` and redeploy with
+   `create-central.sh`. It attaches the central to the network, writes
+   `PRIVATE_IP_2` into `.env` (compose binds :8980/:8983 there too) and bakes
+   `global.hcloud_networks` into `ondemand-pools.yaml`.
+3. The scaler fills networks in list order, counts every attached server, and
+   moves on when a network is full or Hetzner returns the per-network limit
+   error. Each worker's cloud-init dials the central's IP on ITS network. When
+   every network is full it behaves like region exhaustion (AWS fallback for
+   eligible aarch64 pools).
+
+AWS/WireGuard workers are unaffected; they use the primary network's central IP.
+
 ### Running the scaler standalone (ops)
 
 ```bash

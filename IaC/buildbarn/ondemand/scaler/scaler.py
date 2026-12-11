@@ -68,6 +68,7 @@ from providers import (
     LABEL_WG_IP,
     LABEL_WG_PUBKEY,
     ManagedVM,
+    NetworkFullError,
     sanitize_pool_slug,
 )
 from wireguard import WireguardCfg
@@ -128,6 +129,24 @@ def _as_list(v) -> list[str]:
 # ---------------------------------------------------------------------------
 # Typed config + domain objects.
 # ---------------------------------------------------------------------------
+# Hetzner caps every private network at 100 attached resources, no matter how
+# many subnets it has. Past that, creates fail with `resource_limit_exceeded`.
+HETZNER_MAX_SERVERS_PER_NETWORK = 100
+
+
+@dataclasses.dataclass
+class NetworkCfg:
+    """One Hetzner private network workers can join.
+
+    Workers only talk to the central, and networks are isolated from each
+    other, so each network needs the central attached to it. `central_private_ip`
+    is the central's address ON THIS network — what a worker there dials.
+    """
+    id: int
+    central_private_ip: str
+    max_servers: int = HETZNER_MAX_SERVERS_PER_NETWORK
+
+
 @dataclasses.dataclass
 class GlobalCfg:
     scheduler_state_grpc: str
@@ -142,6 +161,10 @@ class GlobalCfg:
     poll_interval_seconds: int
     scale_down_idle_seconds: int
     scale_up_threshold: int
+
+    # Extra-network list (yaml `hcloud_networks`). Empty = legacy single
+    # network from network_id + scheduler_private_ip; use hetzner_networks().
+    networks: list[NetworkCfg] = dataclasses.field(default_factory=list)
 
     # --- AWS Graviton fallback (optional; enabled iff aws_enabled) ----------
     aws_enabled: bool = False
@@ -181,6 +204,12 @@ class GlobalCfg:
     # build actions need it. Filled at load time from scheduler_private_ip
     # when left blank.
     wg_allowed_ips: str = ""
+
+    def hetzner_networks(self) -> list[NetworkCfg]:
+        """Networks in spawn-preference order (first fills first)."""
+        return self.networks or [
+            NetworkCfg(id=self.network_id, central_private_ip=self.scheduler_private_ip or "")
+        ]
 
 
 @dataclasses.dataclass
@@ -318,6 +347,15 @@ def load_config(path: Path) -> Cfg:
         # tunnel. Operators add 10.30.6.9/32 (repo.ci) here if builds need it.
         wg_allowed_ips = f"{scheduler_private_ip}/32"
 
+    networks = [
+        NetworkCfg(
+            id=int(n["id"]),
+            central_private_ip=str(n["central_private_ip"]),
+            max_servers=int(n.get("max_servers", HETZNER_MAX_SERVERS_PER_NETWORK)),
+        )
+        for n in (g.get("hcloud_networks") or [])
+    ]
+
     return Cfg(
         global_=GlobalCfg(
             scheduler_state_grpc=g.get("scheduler_state_grpc", SCHEDULER_STATE_GRPC),
@@ -325,6 +363,7 @@ def load_config(path: Path) -> Cfg:
             scheduler_private_ip=scheduler_private_ip,
             ssh_key_ids=list(g["hcloud_ssh_key_ids"]),
             network_id=int(g["hcloud_network_id"]),
+            networks=networks,
             os_image=g["hcloud_os_image"],
             region_try_chain=list(g["region_try_chain"]),
             max_total_nodes=int(g["max_total_nodes"]),
@@ -559,6 +598,39 @@ def _pool_aws_fallback_ok(
     )
 
 
+def _spawn_hetzner(
+    cfg: Cfg, providers: dict[str, CloudProvider],
+    pool: PoolCfg, hostname: str, suffix: str,
+) -> None:
+    """Create one Hetzner worker on the first private network with room.
+
+    The cloud-init embeds the central's address on the CHOSEN network, so it is
+    rendered per attempt. Raises NetworkFullError when no network can take
+    another VM, or RuntimeError when the region try-chain is exhausted.
+    """
+    hz = providers["hetzner"]
+    for net in hz.networks_with_room(cfg.global_):
+        user_data = render_user_data(
+            worker_src=WORKER_SRC,
+            worker_hostname=hostname,
+            central_private_ip=net.central_private_ip,
+            central_public_url=cfg.global_.scheduler_public_url or "",
+            pool_name=pool.name,
+            runner_image=pool.runner_image,
+            container_image=pool.container_image,
+            bazel_pool_value=pool.bazel_pool_value,
+        )
+        try:
+            hz.create_worker(
+                pool=pool, global_=cfg.global_, user_data=user_data,
+                name_suffix=suffix, network=net,
+            )
+            return
+        except NetworkFullError as e:
+            log.warning("  pool=%s: %s — trying next network", pool.name, e)
+    raise NetworkFullError("hetzner: every private network is full")
+
+
 def _spawn_aws(
     cfg: Cfg, providers: dict[str, CloudProvider], wgcfg: WireguardCfg,
     pool: PoolCfg, hostname: str, suffix: str, used_wg_ips: set[str],
@@ -783,24 +855,12 @@ def iteration(
             else:
                 # Hetzner primary. On region exhaustion, fall back to AWS
                 # Graviton for eligible aarch64 pools.
-                user_data = render_user_data(
-                    worker_src=WORKER_SRC,
-                    worker_hostname=hostname,
-                    central_private_ip=cfg.global_.scheduler_private_ip or "",
-                    central_public_url=cfg.global_.scheduler_public_url or "",
-                    pool_name=pool.name,
-                    runner_image=pool.runner_image,
-                    container_image=pool.container_image,
-                    bazel_pool_value=pool.bazel_pool_value,
-                )
                 try:
-                    providers["hetzner"].create_worker(
-                        pool=pool, global_=cfg.global_, user_data=user_data, name_suffix=suffix,
-                    )
+                    _spawn_hetzner(cfg, providers, pool, hostname, suffix)
                     spawned = True
                 except RuntimeError as e:
-                    # HetznerOps.create_worker raises RuntimeError ONLY when the
-                    # whole region try-chain is exhausted — exactly the capacity
+                    # RuntimeError here means the region try-chain or every
+                    # private network is exhausted — exactly the capacity
                     # condition the AWS fallback exists for.
                     if _pool_aws_fallback_ok(pool, cfg, providers, wgcfg):
                         log.warning(

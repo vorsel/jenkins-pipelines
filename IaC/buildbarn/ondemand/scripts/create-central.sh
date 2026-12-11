@@ -59,6 +59,11 @@ set -euo pipefail
 # because there's exactly one volume and one private network we care about.
 : "${VOLUME_ID:=105484418}"                   # psmdb-buildbarn-cas-ondemand
 : "${NETWORK_ID:=11374636}"                   # psmdb.cd.percona.com
+# Optional second worker network. Hetzner caps a network at 100 servers, so
+# past ~97 workers spawns fail with `resources per network limit reached`.
+# When set, the central is attached to it too and the scaler spills workers
+# there (needs a non-overlapping CIDR, with a subnet). Empty = single network.
+: "${NETWORK_ID_2:=}"
 : "${SSH_KEY_IDS:=24333399 111196538}"        # htz.cd.key + htz.cd.bb-psmdb-ondemand
 
 # The operator's SSH private key used to reach the new server. Matches
@@ -457,6 +462,11 @@ preflight() {
   hcloud network describe "$NETWORK_ID" >/dev/null 2>&1 \
     || die "Hetzner network $NETWORK_ID not found"
   ok "Hetzner private network $NETWORK_ID present"
+  if [[ -n "$NETWORK_ID_2" ]]; then
+    hcloud network describe "$NETWORK_ID_2" >/dev/null 2>&1 \
+      || die "Hetzner network $NETWORK_ID_2 (NETWORK_ID_2) not found"
+    ok "Hetzner private network $NETWORK_ID_2 present (second worker network)"
+  fi
 
   # The Network alone is not enough — scaler.create_server attaches
   # workers to it and needs the network to have at least one Subnet
@@ -480,22 +490,13 @@ preflight() {
   #
   # Both fail loudly here instead.
   local pools_yaml="$COMPOSE_SRC/config/ondemand-pools.yaml"
-  python3 - "$NETWORK_ID" "$pools_yaml" <<'PY'
-import json, os, subprocess, sys, yaml
+  python3 - "$pools_yaml" "$NETWORK_ID" ${NETWORK_ID_2:+"$NETWORK_ID_2"} <<'PY'
+import json, subprocess, sys, yaml
 
-network_id, pools_path = sys.argv[1:3]
+pools_path, *network_ids = sys.argv[1:]
 
-# Subnet inventory via hcloud (already verified above).
-net = json.loads(subprocess.check_output(
-    ["hcloud", "network", "describe", network_id, "-o", "json"]))
-subnets = net.get("subnets") or []
-if not subnets:
-    print(f"  ✗ Hetzner network {network_id} has 0 subnets — "
-          f"workers cannot get private IPs.", file=sys.stderr)
-    print(f"  Fix: hcloud network add-subnet {network_id} --type cloud "
-          f"--network-zone eu-central --ip-range {net['ip_range']}",
-          file=sys.stderr)
-    sys.exit(1)
+# Hetzner's hard cap on resources attached to ONE network; subnets share it.
+NETWORK_CAP = 100
 
 # Useable IP estimate per subnet. Hetzner reserves 4 IPs per subnet
 # (network, gateway, two more for internal services), so useable =
@@ -504,36 +505,58 @@ def useable(ip_range):
     prefix = int(ip_range.split("/")[1])
     return max(0, (1 << (32 - prefix)) - 4)
 
-total = sum(useable(s["ip_range"]) for s in subnets)
-breakdown = ", ".join(f"{s['ip_range']}({useable(s['ip_range'])})" for s in subnets)
-
 # Capacity budget = global.max_total_nodes from ondemand-pools.yaml
 # (the hard cap the scaler enforces; see scaler.py: cfg.global_.max_total_nodes).
 with open(pools_path) as fh:
     pools = yaml.safe_load(fh) or {}
 max_total = int((pools.get("global") or {}).get("max_total_nodes", 0))
 
-# 1.5x headroom for central + decommission overlap + Hetzner's
-# per-subnet reservation slack we don't model precisely.
-budget = max(1, int(max_total * 1.5)) if max_total else 0
+# A network never holds more than NETWORK_CAP servers, so its IP space only
+# has to cover that much, with 1.5x headroom for the central + decommission
+# overlap + Hetzner's per-subnet reservation slack we don't model precisely.
+per_net_need = int(min(max_total or NETWORK_CAP, NETWORK_CAP) * 1.5)
 
-print(f"  network ip_range={net['ip_range']}, subnets={len(subnets)} "
-      f"[{breakdown}], useable={total}, max_total_nodes={max_total}, "
-      f"budget={budget}")
+fleet_cap = 0
+for network_id in network_ids:
+    # Subnet inventory via hcloud (already verified above).
+    net = json.loads(subprocess.check_output(
+        ["hcloud", "network", "describe", network_id, "-o", "json"]))
+    subnets = net.get("subnets") or []
+    if not subnets:
+        print(f"  ✗ Hetzner network {network_id} has 0 subnets — "
+              f"workers cannot get private IPs.", file=sys.stderr)
+        print(f"  Fix: hcloud network add-subnet {network_id} --type cloud "
+              f"--network-zone eu-central --ip-range {net['ip_range']}",
+              file=sys.stderr)
+        sys.exit(1)
 
-if budget and total < budget:
-    print(f"  ✗ subnet capacity {total} < budgeted {budget} "
-          f"(=1.5*max_total_nodes). Workers will hit "
-          f"`no_subnet_available` during matrix bursts.",
+    total = sum(useable(s["ip_range"]) for s in subnets)
+    breakdown = ", ".join(f"{s['ip_range']}({useable(s['ip_range'])})" for s in subnets)
+    print(f"  network {network_id} ip_range={net['ip_range']}, subnets={len(subnets)} "
+          f"[{breakdown}], useable={total}, need>={per_net_need}")
+
+    if total < per_net_need:
+        print(f"  ✗ network {network_id}: subnet capacity {total} < {per_net_need} "
+              f"(=1.5*min(max_total_nodes, {NETWORK_CAP})). Workers will hit "
+              f"`no_subnet_available` during matrix bursts.",
+              file=sys.stderr)
+        print(f"  Fix: add a non-overlapping second subnet, e.g. for a "
+              f"/24 network (256 IPs total) and an existing /28:",
+              file=sys.stderr)
+        print(f"    hcloud network add-subnet {network_id} --type cloud "
+              f"--network-zone eu-central --ip-range "
+              f"{net['ip_range'].split('/')[0].rsplit('.', 1)[0]}.128/25",
+              file=sys.stderr)
+        sys.exit(1)
+    fleet_cap += min(total, NETWORK_CAP)
+
+# Not fatal: the scaler just stops at the network cap. But it means
+# max_total_nodes is unreachable, so say so loudly.
+if max_total and fleet_cap < max_total:
+    print(f"  ! max_total_nodes={max_total} > what the configured network(s) "
+          f"can hold ({fleet_cap}; Hetzner caps a network at {NETWORK_CAP} servers "
+          f"incl. the central). Set NETWORK_ID_2 to add a second worker network.",
           file=sys.stderr)
-    print(f"  Fix: add a non-overlapping second subnet, e.g. for a "
-          f"/24 network (256 IPs total) and an existing /28:",
-          file=sys.stderr)
-    print(f"    hcloud network add-subnet {network_id} --type cloud "
-          f"--network-zone eu-central --ip-range "
-          f"{net['ip_range'].split('/')[0].rsplit('.', 1)[0]}.128/25",
-          file=sys.stderr)
-    sys.exit(1)
 PY
   ok "Hetzner network capacity OK for current pools.yaml budget"
 
@@ -584,6 +607,8 @@ PY
 # -----------------------------------------------------------------------------
 PUBLIC_IP=""
 PRIVATE_IP=""
+# Central's address on the second worker network (empty when NETWORK_ID_2 unset).
+PRIVATE_IP_2=""
 # Set by configure_floating_ip_on_host once $PUBLIC_IP is flipped to the FIP —
 # kept around so summary() can still print the VM's primary address as a
 # fallback SSH endpoint (useful if FIP alias breaks and the operator needs to
@@ -621,12 +646,35 @@ ensure_server() {
 
   local srv_json
   srv_json=$(hcloud server describe "$SERVER_NAME" -o json)
+  # Second worker network: the central must sit on it too, since networks are
+  # isolated and workers there dial the central's address on THAT network.
+  if [[ -n "$NETWORK_ID_2" ]]; then
+    if jq -e --argjson n "$NETWORK_ID_2" '.private_net[]? | select(.network == $n)' \
+         <<<"$srv_json" >/dev/null; then
+      ok "server already attached to network $NETWORK_ID_2"
+    else
+      log "attaching $SERVER_NAME to second worker network $NETWORK_ID_2 …"
+      hcloud server attach-to-network "$SERVER_NAME" --network "$NETWORK_ID_2"
+      ok "attached to network $NETWORK_ID_2"
+      srv_json=$(hcloud server describe "$SERVER_NAME" -o json)
+    fi
+  fi
+
+  # Pick by network id, not private_net[0]: order isn't guaranteed once the
+  # server sits on more than one network.
   PUBLIC_IP=$(jq -r '.public_net.ipv4.ip' <<<"$srv_json")
-  PRIVATE_IP=$(jq -r '.private_net[0].ip' <<<"$srv_json")
+  PRIVATE_IP=$(jq -r --argjson n "$NETWORK_ID" \
+    '.private_net[]? | select(.network == $n) | .ip' <<<"$srv_json")
   [[ -n "$PUBLIC_IP"  && "$PUBLIC_IP"  != "null" ]] || die "could not read public IP"
-  [[ -n "$PRIVATE_IP" && "$PRIVATE_IP" != "null" ]] || die "could not read private IP"
+  [[ -n "$PRIVATE_IP" ]] || die "could not read private IP on network $NETWORK_ID"
   ok "public IP:  $PUBLIC_IP"
-  ok "private IP: $PRIVATE_IP"
+  ok "private IP: $PRIVATE_IP (network $NETWORK_ID)"
+  if [[ -n "$NETWORK_ID_2" ]]; then
+    PRIVATE_IP_2=$(jq -r --argjson n "$NETWORK_ID_2" \
+      '.private_net[]? | select(.network == $n) | .ip' <<<"$srv_json")
+    [[ -n "$PRIVATE_IP_2" ]] || die "could not read private IP on network $NETWORK_ID_2"
+    ok "private IP: $PRIVATE_IP_2 (network $NETWORK_ID_2)"
+  fi
 }
 
 # -----------------------------------------------------------------------------
@@ -1412,12 +1460,14 @@ REMOTE
   rssh \
     "REMOTE_COMPOSE='$REMOTE_COMPOSE'" \
     "PRIVATE_IP='$PRIVATE_IP'" \
+    "PRIVATE_IP_2='${PRIVATE_IP_2:-}'" \
     "PUBLIC_IP='$PUBLIC_IP'" \
     "PUBLIC_HOSTNAME='$PUBLIC_HOSTNAME'" \
     "HCLOUD_TOKEN='$HCLOUD_TOKEN'" \
     "CENTRAL_SSH_KEY_ID='$CENTRAL_SSH_KEY_ID'" \
     "SSH_KEY_IDS='$SSH_KEY_IDS'" \
     "NETWORK_ID='$NETWORK_ID'" \
+    "NETWORK_ID_2='${NETWORK_ID_2:-}'" \
     "GITHUB_OAUTH_CLIENT_ID='$GITHUB_OAUTH_CLIENT_ID'" \
     "GITHUB_OAUTH_CLIENT_SECRET='$GITHUB_OAUTH_CLIENT_SECRET'" \
     "PSMDB_RBE_GHA_AUDIENCE='$PSMDB_RBE_GHA_AUDIENCE'" \
@@ -1526,6 +1576,8 @@ DEX_IMAGE_TAG=v2.41.1
 # URLs (UI deep-links would render with the empty string otherwise).
 PUBLIC_HOSTNAME=$PUBLIC_HOSTNAME
 PRIVATE_IP=$PRIVATE_IP
+# Central's address on the 2nd worker network; empty = single network.
+PRIVATE_IP_2=$PRIVATE_IP_2
 HCLOUD_TOKEN=$HCLOUD_TOKEN
 # OIDC — Dex GitHub connector (forwarded from the operator's shell at
 # bake time). These two are the GitHub OAuth App credentials and are
@@ -1660,9 +1712,9 @@ fi
 # repo file for docs, the baked copy is an artifact consumed by the
 # scaler which only cares about structure.
 POOLS="$REMOTE_COMPOSE/config/ondemand-pools.yaml"
-python3 - "$POOLS" "https://$PUBLIC_HOSTNAME:7982" "$PRIVATE_IP" "$CENTRAL_SSH_KEY_ID" "$SSH_KEY_IDS" "$NETWORK_ID" <<'PY'
+python3 - "$POOLS" "https://$PUBLIC_HOSTNAME:7982" "$PRIVATE_IP" "$CENTRAL_SSH_KEY_ID" "$SSH_KEY_IDS" "$NETWORK_ID" "${NETWORK_ID_2:-}" "${PRIVATE_IP_2:-}" <<'PY'
 import sys, yaml
-path, pub_url, priv_ip, central_key_str, ssh_key_ids_str, network_id_str = sys.argv[1:7]
+path, pub_url, priv_ip, central_key_str, ssh_key_ids_str, network_id_str, network_id_2_str, priv_ip_2 = sys.argv[1:9]
 central_key_id = int(central_key_str)
 # $SSH_KEY_IDS is whitespace-separated in cluster.env (matches the
 # script-level default at the top of create-central.sh). Empty string =
@@ -1678,6 +1730,12 @@ g = doc.setdefault("global", {})
 g["scheduler_public_url"] = pub_url
 g["scheduler_private_ip"] = priv_ip
 g["hcloud_network_id"] = network_id
+# Spawn order = list order: primary network fills first, the second takes the
+# overflow. Always written (even with one entry) so the baked copy is explicit.
+g["hcloud_networks"] = [{"id": network_id, "central_private_ip": priv_ip}]
+if network_id_2_str:
+    g["hcloud_networks"].append(
+        {"id": int(network_id_2_str), "central_private_ip": priv_ip_2})
 
 # Hard-overwrite the SSH key list. Order: operator keys first
 # (so the laptop can SSH in for debugging without depending on the
@@ -1695,7 +1753,7 @@ g["hcloud_ssh_key_ids"] = all_keys
 
 with open(path, "w") as fh:
     yaml.safe_dump(doc, fh, default_flow_style=False, sort_keys=False)
-print(f"  ✓ ondemand-pools.yaml patched: public_url={pub_url}, private_ip={priv_ip}, network_id={network_id}, hcloud_ssh_key_ids={all_keys}")
+print(f"  ✓ ondemand-pools.yaml patched: public_url={pub_url}, private_ip={priv_ip}, network_id={network_id}, networks={[n['id'] for n in g['hcloud_networks']]}, hcloud_ssh_key_ids={all_keys}")
 PY
 
 # Generate config/predeclared.libsonnet from ondemand-pools.yaml. This is
@@ -1922,6 +1980,25 @@ smoke() {
     warn "frontend :8980 ALSO listens on PUBLIC IP $PUBLIC_IP — should be private-only! check ports binding"
   else
     ok "frontend :8980 not exposed publicly (correct — workers only)"
+  fi
+
+  # Second worker network: the NIC must be up on the host with PRIVATE_IP_2
+  # (Hetzner attaches it live, but the guest has to configure it), and both
+  # worker ports must answer there. Warn-only — workers on network 2 just
+  # can't register until this is fixed.
+  if [[ -n "$PRIVATE_IP_2" ]]; then
+    if rssh "ip -4 -o addr show | grep -qw '$PRIVATE_IP_2'"; then
+      ok "second network NIC configured on host ($PRIVATE_IP_2)"
+    else
+      warn "$PRIVATE_IP_2 NOT configured on the central host — check 'ip -4 addr' and networkd/DHCP for the new interface"
+    fi
+    for port in 8980 8983; do
+      if rssh "timeout 3 bash -c ':> /dev/tcp/$PRIVATE_IP_2/$port' 2>/dev/null"; then
+        ok ":$port reachable on second-network IP $PRIVATE_IP_2"
+      else
+        warn ":$port NOT reachable on $PRIVATE_IP_2 — check docker-compose.yml PRIVATE_IP_2 bindings"
+      fi
+    done
   fi
 
   # 7984/7982 = bb-browser / bb-scheduler-admin OIDC redirect.
@@ -2213,7 +2290,8 @@ EOF
 
   Private (psmdb.cd.percona.com network):
     Worker gRPC      : grpc://$PRIVATE_IP:8983        (ondemand workers only)
-
+${PRIVATE_IP_2:+    Worker gRPC (net2): grpc://$PRIVATE_IP_2:8983      (workers on network $NETWORK_ID_2)
+}
   Localhost (on central host only):
     BuildQueueState  : grpc://127.0.0.1:8984          (scaler consumes this)
 

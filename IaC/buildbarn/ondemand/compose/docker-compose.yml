@@ -97,6 +97,9 @@ services:
       # TLS+JWT — see header port-strategy block and
       # worker/config/common.libsonnet for the full reasoning).
       - "${PRIVATE_IP}:8980:8980"
+      # Same port on the central's address in the 2nd worker network (workers
+      # on each network dial the central's IP there). Unset → loopback, a no-op.
+      - "${PRIVATE_IP_2:-127.0.0.1}:8980:8980"
     volumes:
       - ./config:/config:ro
     depends_on:
@@ -120,6 +123,7 @@ services:
     ports:
       - "7982:7982"
       - "${PRIVATE_IP}:8983:8983"
+      - "${PRIVATE_IP_2:-127.0.0.1}:8983:8983"
       - "127.0.0.1:8984:8984"
     volumes:
       - ./config:/config:ro

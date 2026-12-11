@@ -31,9 +31,24 @@ from hcloud.ssh_keys.domain import SSHKey
 from hcloud.networks.domain import Network
 
 if TYPE_CHECKING:                       # avoid a runtime import cycle with scaler.py
-    from scaler import GlobalCfg, PoolCfg
+    from scaler import GlobalCfg, NetworkCfg, PoolCfg
 
 log = logging.getLogger("scaler.providers")
+
+
+class NetworkFullError(RuntimeError):
+    """A Hetzner private network hit its per-network resource cap (100).
+
+    RuntimeError subclass on purpose: when EVERY network is full the scaler
+    treats it like region exhaustion and falls back to AWS where eligible.
+    """
+
+
+def _is_network_full(exc: Exception) -> bool:
+    # Hetzner reports the per-network cap as the generic `resource_limit_exceeded`
+    # code; only the message tells it apart from the project server limit.
+    return (getattr(exc, "code", "") == "resource_limit_exceeded"
+            and "network" in str(exc).lower())
 
 # ---------------------------------------------------------------------------
 # Labels / tags. Same KEYS across both clouds so `list_managed()` parses one
@@ -160,6 +175,27 @@ class HetznerOps:
             ))
         return out
 
+    def networks_with_room(self, global_: "GlobalCfg") -> list["NetworkCfg"]:
+        """Configured networks that still have a free slot, in config order.
+
+        Counts ALL servers attached (central, test boxes, workers), since the
+        cap applies to every resource on the network. If the count can't be
+        read we keep the network and let create_worker's limit error decide.
+        """
+        out: list["NetworkCfg"] = []
+        for net in global_.hetzner_networks():
+            try:
+                used = len(self.client.networks.get_by_id(net.id).servers or [])
+            except Exception:  # noqa: BLE001
+                log.warning("hetzner: cannot count servers on network %s — assuming room", net.id)
+                out.append(net)
+                continue
+            if used >= net.max_servers:
+                log.info("hetzner: network %s full (%d/%d) — skipping", net.id, used, net.max_servers)
+                continue
+            out.append(net)
+        return out
+
     def create_worker(
         self,
         *,
@@ -169,8 +205,14 @@ class HetznerOps:
         name_suffix: str = "",
         extra_labels: dict[str, str] | None = None,
         instance_types: list[str] | None = None,   # AWS-only; ignored here
+        network: "NetworkCfg | None" = None,
     ) -> str:
         """Create a Hetzner VM with region fallback. Returns the new server ID.
+
+        `network` picks the private network the VM joins (default: the first
+        configured one). Raises NetworkFullError if that network is at its cap
+        — the caller retries on the next network; regions are NOT tried since
+        the cap is per network.
 
         Raises RuntimeError when EVERY region in the try-chain is exhausted —
         the scaler treats that exception as the trigger to fall back to AWS
@@ -179,7 +221,8 @@ class HetznerOps:
         name = _worker_name(pool.name, name_suffix)
         labels = _base_labels(pool) | (extra_labels or {})
         ssh_keys = [SSHKey(id=kid) for kid in global_.ssh_key_ids]
-        networks = [Network(id=global_.network_id)]
+        net = network or global_.hetzner_networks()[0]
+        networks = [Network(id=net.id)]
 
         last_err: Exception | None = None
         for region in global_.region_try_chain:
@@ -196,11 +239,13 @@ class HetznerOps:
                     start_after_create=True,
                 )
                 log.info(
-                    "hetzner: spawned %s (id=%s) in %s, type=%s, pool=%s",
-                    name, resp.server.id, region, pool.server_type, pool.name,
+                    "hetzner: spawned %s (id=%s) in %s, net=%s, type=%s, pool=%s",
+                    name, resp.server.id, region, net.id, pool.server_type, pool.name,
                 )
                 return str(resp.server.id)
             except Exception as e:  # noqa: BLE001
+                if _is_network_full(e):
+                    raise NetworkFullError(f"network {net.id} full: {e}") from e
                 last_err = e
                 log.warning("hetzner: create in %s failed: %s — next region", region, e)
         raise RuntimeError(f"hetzner: all regions exhausted; last error: {last_err}")

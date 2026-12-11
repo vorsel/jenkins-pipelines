@@ -33,7 +33,7 @@ for _sub, _attr in [
 
 import scaler  # noqa: E402
 import wireguard  # noqa: E402
-from providers import LABEL_WG_IP, LABEL_WG_PUBKEY, ManagedVM  # noqa: E402
+from providers import LABEL_WG_IP, LABEL_WG_PUBKEY, ManagedVM, NetworkFullError  # noqa: E402
 
 
 # --- builders ---------------------------------------------------------------
@@ -87,20 +87,30 @@ class FakeProvider:
     """Records create/delete; optionally raises RuntimeError on create to
     simulate Hetzner region exhaustion."""
 
-    def __init__(self, name, *, raise_on_create=False, existing=None):
+    def __init__(self, name, *, raise_on_create=False, existing=None,
+                 full_by_count=(), full_on_create=()):
         self.name = name
         self.raise_on_create = raise_on_create
         self.existing = existing or []
+        self.full_by_count = set(full_by_count)      # network ids networks_with_room hides
+        self.full_on_create = set(full_on_create)    # network ids that raise NetworkFullError
         self.created = []
+        self.networks_used = []
         self.deleted = []
 
     def list_managed(self):
         return list(self.existing)
 
+    def networks_with_room(self, global_):
+        return [n for n in global_.hetzner_networks() if n.id not in self.full_by_count]
+
     def create_worker(self, *, pool, global_, user_data, name_suffix="",
-                       extra_labels=None, instance_types=None):
+                       extra_labels=None, instance_types=None, network=None):
         if self.raise_on_create:
             raise RuntimeError(f"{self.name}: all regions exhausted")
+        if network is not None and network.id in self.full_on_create:
+            raise NetworkFullError(f"network {network.id} full")
+        self.networks_used.append(network.id if network else None)
         self.created.append((pool.name, dict(extra_labels or {}), list(instance_types or [])))
         return f"{self.name}-id-{len(self.created)}"
 
@@ -223,6 +233,122 @@ class TestHetznerExhaustionFallsBackToAws(unittest.TestCase):
         aws = FakeProvider("aws")
         scaler.iteration(cfg, {"hetzner": hetzner, "aws": aws}, make_wg(), {})
         self.assertEqual(aws.created, [], "ineligible pool must not spawn on AWS")
+
+
+class TestMultiNetworkSpawn(unittest.TestCase):
+    """Workers must land on a network with room AND dial the central's
+    address on THAT network."""
+
+    NETS = [scaler.NetworkCfg(id=100, central_private_ip="10.30.246.2"),
+            scaler.NetworkCfg(id=200, central_private_ip="10.30.247.2")]
+
+    def setUp(self):
+        self._save = {k: getattr(scaler, k) for k in
+                      ("DRY_RUN", "list_platform_queues", "render_user_data", "render_aws_user_data")}
+        self._wg = (wireguard.reconcile_peers, wireguard.gen_keypair,
+                    wireguard.add_peer, wireguard.remove_peer)
+        scaler.DRY_RUN = False
+        self.rendered_ips = []
+
+        def fake_render(**kw):
+            self.rendered_ips.append(kw["central_private_ip"])
+            return "dummy"
+        scaler.render_user_data = fake_render
+        scaler.render_aws_user_data = lambda **kw: "dummy"
+        wireguard.reconcile_peers = lambda *a, **k: None
+        wireguard.gen_keypair = lambda: ("PRIV=", "PUBKEY=")
+        wireguard.add_peer = lambda iface, pub, ip: None
+        wireguard.remove_peer = lambda iface, pub: None
+
+    def tearDown(self):
+        for k, v in self._save.items():
+            setattr(scaler, k, v)
+        (wireguard.reconcile_peers, wireguard.gen_keypair,
+         wireguard.add_peer, wireguard.remove_peer) = self._wg
+
+    def _run(self, hetzner, pool=None):
+        pool = pool or make_pool(provider="hetzner", bazel_pool_value="x86_64",
+                                 server_type="cpx42", aws_fallback=False)
+        g = make_global(network_id=100, scheduler_private_ip="10.30.246.2",
+                        networks=list(self.NETS), aws_enabled=False)
+        cfg = scaler.Cfg(global_=g, pools={pool.name: pool})
+        scaler.list_platform_queues = lambda ep: [make_queue(pool, queued=12)]
+        aws = FakeProvider("aws")
+        scaler.iteration(cfg, {"hetzner": hetzner, "aws": aws}, make_wg(), {})
+        return aws
+
+    def test_first_network_preferred(self):
+        hz = FakeProvider("hetzner")
+        self._run(hz)
+        self.assertEqual(hz.networks_used, [100])
+        self.assertEqual(self.rendered_ips, ["10.30.246.2"])
+
+    def test_full_by_count_goes_to_second_network(self):
+        hz = FakeProvider("hetzner", full_by_count=[100])
+        self._run(hz)
+        self.assertEqual(hz.networks_used, [200])
+        self.assertEqual(self.rendered_ips, ["10.30.247.2"])
+
+    def test_limit_error_retries_next_network_with_its_central_ip(self):
+        hz = FakeProvider("hetzner", full_on_create=[100])
+        self._run(hz)
+        self.assertEqual(hz.networks_used, [200])
+        self.assertEqual(self.rendered_ips, ["10.30.246.2", "10.30.247.2"])
+
+    def test_all_networks_full_spawns_nothing_without_fallback(self):
+        hz = FakeProvider("hetzner", full_on_create=[100, 200])
+        aws = self._run(hz)
+        self.assertEqual(hz.created, [])
+        self.assertEqual(aws.created, [])
+
+    def test_all_networks_full_falls_back_to_aws_for_eligible_pool(self):
+        pool = make_pool()                          # aarch64, aws_fallback=True
+        hz = FakeProvider("hetzner", full_by_count=[100, 200])
+        g = make_global(network_id=100, scheduler_private_ip="10.30.246.2",
+                        networks=list(self.NETS))
+        cfg = scaler.Cfg(global_=g, pools={pool.name: pool})
+        scaler.list_platform_queues = lambda ep: [make_queue(pool, queued=12)]
+        aws = FakeProvider("aws")
+        scaler.iteration(cfg, {"hetzner": hz, "aws": aws}, make_wg(), {})
+        self.assertEqual(hz.created, [])
+        self.assertEqual(len(aws.created), 1)
+
+
+class TestNetworkConfig(unittest.TestCase):
+    def test_legacy_single_network_when_list_absent(self):
+        g = make_global(network_id=7, scheduler_private_ip="10.1.1.2")
+        nets = g.hetzner_networks()
+        self.assertEqual([(n.id, n.central_private_ip, n.max_servers) for n in nets],
+                         [(7, "10.1.1.2", 100)])
+
+    def test_load_config_parses_network_list(self):
+        import tempfile
+        import textwrap
+        from pathlib import Path
+        yml = textwrap.dedent("""
+            global:
+              scheduler_private_ip: 10.30.246.2
+              scheduler_public_url: https://x
+              hcloud_ssh_key_ids: [1]
+              hcloud_network_id: 100
+              hcloud_networks:
+                - {id: 100, central_private_ip: 10.30.246.2}
+                - {id: 200, central_private_ip: 10.30.247.2, max_servers: 90}
+              hcloud_os_image: debian-13
+              region_try_chain: [hel1]
+              max_total_nodes: 150
+              max_cost_per_hour_eur: 2.0
+              poll_interval_seconds: 30
+              scale_down_idle_seconds: 600
+              scale_up_threshold: 1
+            pools: {}
+        """)
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as fh:
+            fh.write(yml)
+        cfg = scaler.load_config(Path(fh.name))
+        self.assertEqual([(n.id, n.central_private_ip, n.max_servers)
+                          for n in cfg.global_.hetzner_networks()],
+                         [(100, "10.30.246.2", 100), (200, "10.30.247.2", 90)])
 
 
 class TestScaleDownDispatchesByProvider(unittest.TestCase):
