@@ -79,7 +79,9 @@ local predeclared = import 'predeclared.libsonnet';
         { toolInvocationId: {} },
       ],
       initialSizeClassAnalyzer: {
-        defaultExecutionTimeout: '1800s',
+        // heavy 8.0 query/*.cpp TUs take 1800s+ on arm workers; keep under
+        // Bazel's --remote_timeout (3600s)
+        defaultExecutionTimeout: '3000s',
         maximumExecutionTimeout: '7200s',
       },
     },
