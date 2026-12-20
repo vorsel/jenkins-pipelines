@@ -219,9 +219,9 @@ wireguard:
 # Each tag suffix is the SHA of the last commit touching
 # percona-packaging/scripts/psmdb_builder.sh on the corresponding
 # vorsel/percona-server-mongodb branch —
-# PSMDB-2054_psmdb_rbe_support_in_build_routines__master for master, a
-# per-ticket branch for v8.0 and v8.3 (both lines have moved past PSMDB-2054):
-#   - master: mongo SHA 52917c227b04255a129d9b5617228c2269662871
+# master for master (the 9.0 port, PSMDB-2320), a per-ticket branch for
+# v8.0 and v8.3 (both lines have moved past PSMDB-2054):
+#   - master: mongo SHA 91c88a1a2a2399394bbd62c4cd186bb75f7cc9d0
 #   - v8.3:   mongo SHA 2d593e6f8e85df6f1865ceff13993a02a595d856
 #             (PSMDB-2198_psmdb83_add_deb13_trixie_amd64_arm64_support)
 #   - v8.0:   mongo SHA a7a131ec9cd863d4cdd261bb10acb69d2946c020
@@ -235,7 +235,7 @@ wireguard:
 # runner_image (the sole routing source of truth); the key suffix is a
 # human label the scaler never parses.
 #
-# Coverage: 158 pools. Every distro is an x86_64 + aarch64 sibling pair
+# Coverage: 146 pools. Every distro is an x86_64 + aarch64 sibling pair
 # (including debian-bookworm, since IaC/buildbarn/runners/debian-bookworm-
 # aarch64/ was added), so per-generation counts are always even. Every pool
 # is min_nodes: 0 — an unreferenced one costs nothing until an action routes
@@ -251,7 +251,8 @@ wireguard:
 #                Both feature generations collapse into one __main once
 #                PSMDB-2197 and PSMDB-2198 merge and v8.3 is rebuilt.
 #   * v9.0   — 18: __main 9 distros x2 (de44304e5d2a, PSMDB-2218)
-#   * master — 30: three in-flight generations, pool keys still use short-sha
+#   * master — 18: 9 distros x2 (91c88a1a2a23, PSMDB-2320), sized as v9.0
+#                  __main; key keeps the short-sha
 #
 # Why aarch64 siblings can share `runner_image` with their x86_64 sibling:
 # the URL points to a multi-arch manifest list (one per (distro, version,
@@ -329,25 +330,6 @@ pools:
     max_nodes: 10
     aws_fallback: true               # Graviton fallback (aws.enabled: true)
 
-  ubuntu-noble-x86_64__vmaster__52917c227b04:
-    runner_image: "docker.io/perconalab/psmdb-rbe:ubuntu-noble-master-52917c227b04255a129d9b5617228c2269662871"
-    bazel_pool_value: x86_64
-    psmdb_version: "master"
-    server_type: cpx42
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 25
-
-  ubuntu-noble-aarch64__vmaster__52917c227b04:
-    runner_image: "docker.io/perconalab/psmdb-rbe:ubuntu-noble-master-52917c227b04255a129d9b5617228c2269662871"
-    bazel_pool_value: aarch64
-    psmdb_version: "master"
-    server_type: cax31
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-    aws_fallback: true               # Graviton fallback (aws.enabled: true)
-
   # ==========================================================================
   # ubuntu-jammy (Ubuntu 22.04) — distro_or_os "ubuntu22"
   # ==========================================================================
@@ -404,24 +386,6 @@ pools:
     concurrency: 12
     min_nodes: 0
     max_nodes: 10
-
-  ubuntu-jammy-x86_64__vmaster__52917c227b04:
-    runner_image: "docker.io/perconalab/psmdb-rbe:ubuntu-jammy-master-52917c227b04255a129d9b5617228c2269662871"
-    bazel_pool_value: x86_64
-    psmdb_version: "master"
-    server_type: cpx42
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
-  ubuntu-jammy-aarch64__vmaster__52917c227b04:
-    runner_image: "docker.io/perconalab/psmdb-rbe:ubuntu-jammy-master-52917c227b04255a129d9b5617228c2269662871"
-    bazel_pool_value: aarch64
-    psmdb_version: "master"
-    server_type: cax31
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
 
   # ==========================================================================
   # debian-bookworm (Debian 12) — distro_or_os "debian12"
@@ -483,24 +447,6 @@ pools:
     min_nodes: 0
     max_nodes: 10
 
-  debian-bookworm-x86_64__vmaster__52917c227b04:
-    runner_image: "docker.io/perconalab/psmdb-rbe:debian-bookworm-master-52917c227b04255a129d9b5617228c2269662871"
-    bazel_pool_value: x86_64
-    psmdb_version: "master"
-    server_type: cpx42
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
-  debian-bookworm-aarch64__vmaster__52917c227b04:
-    runner_image: "docker.io/perconalab/psmdb-rbe:debian-bookworm-master-52917c227b04255a129d9b5617228c2269662871"
-    bazel_pool_value: aarch64
-    psmdb_version: "master"
-    server_type: cax31
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
   # ==========================================================================
   # oraclelinux-8 (RHEL8-compatible) — distro_or_os "rhel8"
   # ==========================================================================
@@ -557,24 +503,6 @@ pools:
     concurrency: 12
     min_nodes: 0
     max_nodes: 10
-
-  oraclelinux-8-x86_64__vmaster__52917c227b04:
-    runner_image: "docker.io/perconalab/psmdb-rbe:oraclelinux-8-master-52917c227b04255a129d9b5617228c2269662871"
-    bazel_pool_value: x86_64
-    psmdb_version: "master"
-    server_type: cpx42
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
-  oraclelinux-8-aarch64__vmaster__52917c227b04:
-    runner_image: "docker.io/perconalab/psmdb-rbe:oraclelinux-8-master-52917c227b04255a129d9b5617228c2269662871"
-    bazel_pool_value: aarch64
-    psmdb_version: "master"
-    server_type: cax31
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
 
   # ==========================================================================
   # oraclelinux-9 (RHEL9-compatible) — distro_or_os "rhel9"
@@ -633,24 +561,6 @@ pools:
     min_nodes: 0
     max_nodes: 10
 
-  oraclelinux-9-x86_64__vmaster__52917c227b04:
-    runner_image: "docker.io/perconalab/psmdb-rbe:oraclelinux-9-master-52917c227b04255a129d9b5617228c2269662871"
-    bazel_pool_value: x86_64
-    psmdb_version: "master"
-    server_type: cpx42
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
-  oraclelinux-9-aarch64__vmaster__52917c227b04:
-    runner_image: "docker.io/perconalab/psmdb-rbe:oraclelinux-9-master-52917c227b04255a129d9b5617228c2269662871"
-    bazel_pool_value: aarch64
-    psmdb_version: "master"
-    server_type: cax31
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
   # ==========================================================================
   # amazonlinux-2023 — distro_or_os "amazon_linux_2023"
   # ==========================================================================
@@ -708,32 +618,13 @@ pools:
     min_nodes: 0
     max_nodes: 10
 
-  amazonlinux-2023-x86_64__vmaster__52917c227b04:
-    runner_image: "docker.io/perconalab/psmdb-rbe:amazonlinux-2023-master-52917c227b04255a129d9b5617228c2269662871"
-    bazel_pool_value: x86_64
-    psmdb_version: "master"
-    server_type: cpx42
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
-  amazonlinux-2023-aarch64__vmaster__52917c227b04:
-    runner_image: "docker.io/perconalab/psmdb-rbe:amazonlinux-2023-master-52917c227b04255a129d9b5617228c2269662871"
-    bazel_pool_value: aarch64
-    psmdb_version: "master"
-    server_type: cax31
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
   # ==========================================================================
   # New-distro pools (PSMDB-1943 / PSMDB-2028 / PSMDB-2073).
   #
   # No longer smoke-only: the 8.0 and 8.3 lines build these three distros in
   # their regular runner-image generation, so their pools carry the same
-  # __main SHA as every other distro. master still points at the combined
-  # branch `test_PSMDB-1943_2028_2073_combined__master_new_distros`
-  # (4513e9fa839a) until those distros land on mainline master.
+  # __main SHA as every other distro. so does master since PSMDB-2320
+  # (91c88a1a2a23).
   # ==========================================================================
 
   # ==========================================================================
@@ -793,24 +684,6 @@ pools:
     min_nodes: 0
     max_nodes: 10
 
-  oraclelinux-10-x86_64__vmaster__4513e9fa839a:
-    runner_image: "docker.io/perconalab/psmdb-rbe:oraclelinux-10-master-4513e9fa839a33f982cad446e5d1fe941c4a2d3c"
-    bazel_pool_value: x86_64
-    psmdb_version: "master"
-    server_type: cpx42
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
-  oraclelinux-10-aarch64__vmaster__4513e9fa839a:
-    runner_image: "docker.io/perconalab/psmdb-rbe:oraclelinux-10-master-4513e9fa839a33f982cad446e5d1fe941c4a2d3c"
-    bazel_pool_value: aarch64
-    psmdb_version: "master"
-    server_type: cax31
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
   # ==========================================================================
   # debian-trixie (Debian 13) — distro_or_os "debian13" — PSMDB-2028
   # ==========================================================================
@@ -868,24 +741,6 @@ pools:
     min_nodes: 0
     max_nodes: 10
 
-  debian-trixie-x86_64__vmaster__4513e9fa839a:
-    runner_image: "docker.io/perconalab/psmdb-rbe:debian-trixie-master-4513e9fa839a33f982cad446e5d1fe941c4a2d3c"
-    bazel_pool_value: x86_64
-    psmdb_version: "master"
-    server_type: cpx42
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
-  debian-trixie-aarch64__vmaster__4513e9fa839a:
-    runner_image: "docker.io/perconalab/psmdb-rbe:debian-trixie-master-4513e9fa839a33f982cad446e5d1fe941c4a2d3c"
-    bazel_pool_value: aarch64
-    psmdb_version: "master"
-    server_type: cax31
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
   # ==========================================================================
   # ubuntu-resolute (Ubuntu 26.04 LTS) — distro_or_os "ubuntu26" — PSMDB-2073
   # ==========================================================================
@@ -924,24 +779,6 @@ pools:
     concurrency: 12
     min_nodes: 0
     max_nodes: 10
-
-  ubuntu-resolute-x86_64__vmaster__4513e9fa839a:
-    runner_image: "docker.io/perconalab/psmdb-rbe:ubuntu-resolute-master-4513e9fa839a33f982cad446e5d1fe941c4a2d3c"
-    bazel_pool_value: x86_64
-    psmdb_version: "master"
-    server_type: cpx42
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
-  ubuntu-resolute-aarch64__vmaster__4513e9fa839a:
-    runner_image: "docker.io/perconalab/psmdb-rbe:ubuntu-resolute-master-4513e9fa839a33f982cad446e5d1fe941c4a2d3c"
-    bazel_pool_value: aarch64
-    psmdb_version: "master"
-    server_type: cax31
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
 
   # ============================================================================
   # FEATURE BRANCH POOLS — temporary, drop after the feature branch merges
@@ -1551,126 +1388,6 @@ pools:
     concurrency: 12
     min_nodes: 0
     max_nodes: 10
-
-  # ---------------------------------------------------------------------------
-  # PSMDB-2090 (vorsel/percona-server-mongodb#PSMDB-2090, branched from master)
-  #   Fix scope: install_deps() in percona-packaging/scripts/psmdb_builder.sh
-  #   mirrors upstream mongo RBE container deps (libncurses, build-essential,
-  #   percona-release 1.0-33 + apt-get install ./*.deb for gnupg-aware
-  #   resolution, etc.) PLUS SERVER-122806 test deps (hostname, iproute[2],
-  #   openssl, zip). HEAD SHA: a6d12841c289bb5ecfeff72cd00f0b9dbeba2479.
-  #   Image mirror: docker.io/perconalab/psmdb-rbe:<distro>-master-a6d12841c289…
-  #   Pinned in PSMDB-2090 branch's bazel/platforms/psmdb_rbe_containers.bzl.
-  # ---------------------------------------------------------------------------
-
-  ubuntu-noble-x86_64__vmaster__a6d12841c289:
-    runner_image: "docker.io/perconalab/psmdb-rbe:ubuntu-noble-master-a6d12841c289bb5ecfeff72cd00f0b9dbeba2479"
-    bazel_pool_value: x86_64
-    psmdb_version: "master"
-    server_type: cpx42
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 25
-
-  ubuntu-noble-aarch64__vmaster__a6d12841c289:
-    runner_image: "docker.io/perconalab/psmdb-rbe:ubuntu-noble-master-a6d12841c289bb5ecfeff72cd00f0b9dbeba2479"
-    bazel_pool_value: aarch64
-    psmdb_version: "master"
-    server_type: cax31
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
-  ubuntu-jammy-x86_64__vmaster__a6d12841c289:
-    runner_image: "docker.io/perconalab/psmdb-rbe:ubuntu-jammy-master-a6d12841c289bb5ecfeff72cd00f0b9dbeba2479"
-    bazel_pool_value: x86_64
-    psmdb_version: "master"
-    server_type: cpx42
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
-  ubuntu-jammy-aarch64__vmaster__a6d12841c289:
-    runner_image: "docker.io/perconalab/psmdb-rbe:ubuntu-jammy-master-a6d12841c289bb5ecfeff72cd00f0b9dbeba2479"
-    bazel_pool_value: aarch64
-    psmdb_version: "master"
-    server_type: cax31
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
-  debian-bookworm-x86_64__vmaster__a6d12841c289:
-    runner_image: "docker.io/perconalab/psmdb-rbe:debian-bookworm-master-a6d12841c289bb5ecfeff72cd00f0b9dbeba2479"
-    bazel_pool_value: x86_64
-    psmdb_version: "master"
-    server_type: cpx42
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
-  debian-bookworm-aarch64__vmaster__a6d12841c289:
-    runner_image: "docker.io/perconalab/psmdb-rbe:debian-bookworm-master-a6d12841c289bb5ecfeff72cd00f0b9dbeba2479"
-    bazel_pool_value: aarch64
-    psmdb_version: "master"
-    server_type: cax31
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
-  oraclelinux-8-x86_64__vmaster__a6d12841c289:
-    runner_image: "docker.io/perconalab/psmdb-rbe:oraclelinux-8-master-a6d12841c289bb5ecfeff72cd00f0b9dbeba2479"
-    bazel_pool_value: x86_64
-    psmdb_version: "master"
-    server_type: cpx42
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
-  oraclelinux-8-aarch64__vmaster__a6d12841c289:
-    runner_image: "docker.io/perconalab/psmdb-rbe:oraclelinux-8-master-a6d12841c289bb5ecfeff72cd00f0b9dbeba2479"
-    bazel_pool_value: aarch64
-    psmdb_version: "master"
-    server_type: cax31
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
-  oraclelinux-9-x86_64__vmaster__a6d12841c289:
-    runner_image: "docker.io/perconalab/psmdb-rbe:oraclelinux-9-master-a6d12841c289bb5ecfeff72cd00f0b9dbeba2479"
-    bazel_pool_value: x86_64
-    psmdb_version: "master"
-    server_type: cpx42
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
-  oraclelinux-9-aarch64__vmaster__a6d12841c289:
-    runner_image: "docker.io/perconalab/psmdb-rbe:oraclelinux-9-master-a6d12841c289bb5ecfeff72cd00f0b9dbeba2479"
-    bazel_pool_value: aarch64
-    psmdb_version: "master"
-    server_type: cax31
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
-  amazonlinux-2023-x86_64__vmaster__a6d12841c289:
-    runner_image: "docker.io/perconalab/psmdb-rbe:amazonlinux-2023-master-a6d12841c289bb5ecfeff72cd00f0b9dbeba2479"
-    bazel_pool_value: x86_64
-    psmdb_version: "master"
-    server_type: cpx42
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
-  amazonlinux-2023-aarch64__vmaster__a6d12841c289:
-    runner_image: "docker.io/perconalab/psmdb-rbe:amazonlinux-2023-master-a6d12841c289bb5ecfeff72cd00f0b9dbeba2479"
-    bazel_pool_value: aarch64
-    psmdb_version: "master"
-    server_type: cax31
-    concurrency: 12
-    min_nodes: 0
-    max_nodes: 5
-
   # ---------------------------------------------------------------------------
   # v9.0 __main tier — first 9.0 generation, SHA de44304e5d2a8ae8cc229da38e8006657085ee4d
   #   (PSMDB-2218: el10 + deb13 + ubuntu 26.04 on top of upstream v9.0),
@@ -1837,6 +1554,177 @@ pools:
     runner_image: "docker.io/perconalab/psmdb-rbe:ubuntu-resolute-9.0-de44304e5d2a8ae8cc229da38e8006657085ee4d"
     bazel_pool_value: aarch64
     psmdb_version: "9.0"
+    server_type: cax31
+    concurrency: 12
+    min_nodes: 0
+    max_nodes: 10
+
+  # ---------------------------------------------------------------------------
+  # master tier — mongo SHA 91c88a1a2a2399394bbd62c4cd186bb75f7cc9d0
+  #   (PSMDB-2320: master with everything from v9.0 — el10 + deb13 + ubuntu 26.04,
+  #   tools split out). Must match bazel/platforms/psmdb_rbe_containers.bzl on
+  #   master; sizing cloned from the v9.0 __main tier.
+  #   Image mirror: docker.io/perconalab/psmdb-rbe:<distro>-master-91c88a1a2a23…
+  # ---------------------------------------------------------------------------
+
+  ubuntu-noble-x86_64__vmaster__91c88a1a2a23:
+    runner_image: "docker.io/perconalab/psmdb-rbe:ubuntu-noble-master-91c88a1a2a2399394bbd62c4cd186bb75f7cc9d0"
+    bazel_pool_value: x86_64
+    psmdb_version: "master"
+    server_type: cpx42
+    concurrency: 12
+    min_nodes: 0
+    max_nodes: 25
+
+  ubuntu-noble-aarch64__vmaster__91c88a1a2a23:
+    runner_image: "docker.io/perconalab/psmdb-rbe:ubuntu-noble-master-91c88a1a2a2399394bbd62c4cd186bb75f7cc9d0"
+    bazel_pool_value: aarch64
+    psmdb_version: "master"
+    server_type: cax31
+    concurrency: 12
+    min_nodes: 0
+    max_nodes: 10
+    aws_fallback: true               # Graviton fallback (aws.enabled: true)
+
+  ubuntu-jammy-x86_64__vmaster__91c88a1a2a23:
+    runner_image: "docker.io/perconalab/psmdb-rbe:ubuntu-jammy-master-91c88a1a2a2399394bbd62c4cd186bb75f7cc9d0"
+    bazel_pool_value: x86_64
+    psmdb_version: "master"
+    server_type: cpx42
+    concurrency: 12
+    min_nodes: 0
+    max_nodes: 10
+
+  ubuntu-jammy-aarch64__vmaster__91c88a1a2a23:
+    runner_image: "docker.io/perconalab/psmdb-rbe:ubuntu-jammy-master-91c88a1a2a2399394bbd62c4cd186bb75f7cc9d0"
+    bazel_pool_value: aarch64
+    psmdb_version: "master"
+    server_type: cax31
+    concurrency: 12
+    min_nodes: 0
+    max_nodes: 10
+
+  debian-bookworm-x86_64__vmaster__91c88a1a2a23:
+    runner_image: "docker.io/perconalab/psmdb-rbe:debian-bookworm-master-91c88a1a2a2399394bbd62c4cd186bb75f7cc9d0"
+    bazel_pool_value: x86_64
+    psmdb_version: "master"
+    server_type: cpx42
+    concurrency: 12
+    min_nodes: 0
+    max_nodes: 10
+
+  debian-bookworm-aarch64__vmaster__91c88a1a2a23:
+    runner_image: "docker.io/perconalab/psmdb-rbe:debian-bookworm-master-91c88a1a2a2399394bbd62c4cd186bb75f7cc9d0"
+    bazel_pool_value: aarch64
+    psmdb_version: "master"
+    server_type: cax31
+    concurrency: 12
+    min_nodes: 0
+    max_nodes: 10
+
+  oraclelinux-8-x86_64__vmaster__91c88a1a2a23:
+    runner_image: "docker.io/perconalab/psmdb-rbe:oraclelinux-8-master-91c88a1a2a2399394bbd62c4cd186bb75f7cc9d0"
+    bazel_pool_value: x86_64
+    psmdb_version: "master"
+    server_type: cpx42
+    concurrency: 12
+    min_nodes: 0
+    max_nodes: 10
+
+  oraclelinux-8-aarch64__vmaster__91c88a1a2a23:
+    runner_image: "docker.io/perconalab/psmdb-rbe:oraclelinux-8-master-91c88a1a2a2399394bbd62c4cd186bb75f7cc9d0"
+    bazel_pool_value: aarch64
+    psmdb_version: "master"
+    server_type: cax31
+    concurrency: 12
+    min_nodes: 0
+    max_nodes: 10
+
+  oraclelinux-9-x86_64__vmaster__91c88a1a2a23:
+    runner_image: "docker.io/perconalab/psmdb-rbe:oraclelinux-9-master-91c88a1a2a2399394bbd62c4cd186bb75f7cc9d0"
+    bazel_pool_value: x86_64
+    psmdb_version: "master"
+    server_type: cpx42
+    concurrency: 12
+    min_nodes: 0
+    max_nodes: 10
+
+  oraclelinux-9-aarch64__vmaster__91c88a1a2a23:
+    runner_image: "docker.io/perconalab/psmdb-rbe:oraclelinux-9-master-91c88a1a2a2399394bbd62c4cd186bb75f7cc9d0"
+    bazel_pool_value: aarch64
+    psmdb_version: "master"
+    server_type: cax31
+    concurrency: 12
+    min_nodes: 0
+    max_nodes: 10
+
+  amazonlinux-2023-x86_64__vmaster__91c88a1a2a23:
+    runner_image: "docker.io/perconalab/psmdb-rbe:amazonlinux-2023-master-91c88a1a2a2399394bbd62c4cd186bb75f7cc9d0"
+    bazel_pool_value: x86_64
+    psmdb_version: "master"
+    server_type: cpx42
+    concurrency: 12
+    min_nodes: 0
+    max_nodes: 10
+
+  amazonlinux-2023-aarch64__vmaster__91c88a1a2a23:
+    runner_image: "docker.io/perconalab/psmdb-rbe:amazonlinux-2023-master-91c88a1a2a2399394bbd62c4cd186bb75f7cc9d0"
+    bazel_pool_value: aarch64
+    psmdb_version: "master"
+    server_type: cax31
+    concurrency: 12
+    min_nodes: 0
+    max_nodes: 10
+
+  oraclelinux-10-x86_64__vmaster__91c88a1a2a23:
+    runner_image: "docker.io/perconalab/psmdb-rbe:oraclelinux-10-master-91c88a1a2a2399394bbd62c4cd186bb75f7cc9d0"
+    bazel_pool_value: x86_64
+    psmdb_version: "master"
+    server_type: cpx42
+    concurrency: 12
+    min_nodes: 0
+    max_nodes: 10
+
+  oraclelinux-10-aarch64__vmaster__91c88a1a2a23:
+    runner_image: "docker.io/perconalab/psmdb-rbe:oraclelinux-10-master-91c88a1a2a2399394bbd62c4cd186bb75f7cc9d0"
+    bazel_pool_value: aarch64
+    psmdb_version: "master"
+    server_type: cax31
+    concurrency: 12
+    min_nodes: 0
+    max_nodes: 10
+
+  debian-trixie-x86_64__vmaster__91c88a1a2a23:
+    runner_image: "docker.io/perconalab/psmdb-rbe:debian-trixie-master-91c88a1a2a2399394bbd62c4cd186bb75f7cc9d0"
+    bazel_pool_value: x86_64
+    psmdb_version: "master"
+    server_type: cpx42
+    concurrency: 12
+    min_nodes: 0
+    max_nodes: 10
+
+  debian-trixie-aarch64__vmaster__91c88a1a2a23:
+    runner_image: "docker.io/perconalab/psmdb-rbe:debian-trixie-master-91c88a1a2a2399394bbd62c4cd186bb75f7cc9d0"
+    bazel_pool_value: aarch64
+    psmdb_version: "master"
+    server_type: cax31
+    concurrency: 12
+    min_nodes: 0
+    max_nodes: 10
+
+  ubuntu-resolute-x86_64__vmaster__91c88a1a2a23:
+    runner_image: "docker.io/perconalab/psmdb-rbe:ubuntu-resolute-master-91c88a1a2a2399394bbd62c4cd186bb75f7cc9d0"
+    bazel_pool_value: x86_64
+    psmdb_version: "master"
+    server_type: cpx42
+    concurrency: 12
+    min_nodes: 0
+    max_nodes: 10
+
+  ubuntu-resolute-aarch64__vmaster__91c88a1a2a23:
+    runner_image: "docker.io/perconalab/psmdb-rbe:ubuntu-resolute-master-91c88a1a2a2399394bbd62c4cd186bb75f7cc9d0"
+    bazel_pool_value: aarch64
+    psmdb_version: "master"
     server_type: cax31
     concurrency: 12
     min_nodes: 0
