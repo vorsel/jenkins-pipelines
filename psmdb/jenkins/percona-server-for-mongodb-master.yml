@@ -1,0 +1,28 @@
+- job:
+    name: hetzner-psmdbmaster-autobuild-RELEASE
+    project-type: pipeline
+    description: |
+        Do not edit this job through the web!
+        PSMDB master builds into the psmdbmaster repo, run by the schedule below (PSMDB-2320).
+    pipeline-scm:
+      scm:
+        - git:
+            url: https://github.com/vorsel/jenkins-pipelines.git
+            branches:
+            - 'PSMDB-2320_master_autobuild'
+            wipe-workspace: false
+      lightweight-checkout: true
+      script-path: psmdb/jenkins/percona-server-for-mongodb-master.groovy
+    # needs the Parameterized Scheduler plugin. one line per schedule:
+    #   PLATFORMS          what to build (see the job parameter), comma separated
+    #   SCHEDULE           its own last-green-run state, so schedules don't skip each other
+    #   MIN_INTERVAL_DAYS  bi-weekly is a weekly timer that skips when the last green
+    #                      run is younger than 13 days, so a failed run is retried a week later
+    # a run is also skipped when the branch head is what the schedule built last time.
+    # to turn daily on, take its platforms out of the bi-weekly line, otherwise they
+    # are built twice on Saturdays.
+    triggers:
+      - parameterized-timer:
+          cron: |
+            H 2 * * 6 % PLATFORMS=all;SCHEDULE=biweekly;MIN_INTERVAL_DAYS=13
+            # H 1 * * * % PLATFORMS=ol9,noble,resolute;SCHEDULE=daily;MIN_INTERVAL_DAYS=0
