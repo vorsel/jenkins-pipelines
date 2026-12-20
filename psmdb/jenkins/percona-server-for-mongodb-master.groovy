@@ -154,11 +154,14 @@ if [ ${changed} = 1 ]; then
 fi
 '''
 
-// new apt repo: reprepro conf from psmdb-90, with Limit set to KEEP so reprepro
-// drops the oldest version itself. no-op once the conf is there.
+// new repo: sync2ProdAutoBuild rsyncs into <repo>/yum/<comp>/ and <repo>/apt/ on the
+// web host, and rsync won't create the missing <repo>/yum parent, so make it.
+// apt: reprepro conf from psmdb-90, with Limit set to KEEP so reprepro drops the
+// oldest version itself. both steps are no-ops once done.
 INIT_APT_SH = '''
 set -euo pipefail
 REPO=$1 KEEP=$2
+ssh 10.30.9.32 mkdir -p /www/repo.percona.com/htdocs/${REPO}/yum /www/repo.percona.com/htdocs/${REPO}/apt
 conf=/srv/repo-copy/${REPO}/apt/conf
 [ -f "${conf}/distributions" ] && { echo "${conf}/distributions exists"; exit 0; }
 mkdir -p "${conf}"
