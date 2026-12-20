@@ -8,7 +8,8 @@ library changelog: false, identifier: 'lib@hetzner', retriever: modernSCM([
 //   SCHEDULE             -> name of the schedule line; skip when nothing new since its last green run
 //   version              -> read from .bazelrc.target_mongo_version, release 0.<date>.<build>.g<sha7>
 //   KEEP_VERSIONS        -> old versions are pruned from the yum repo and downloads TESTING
-//                           (apt does it itself, the repo conf has Limit: KEEP_VERSIONS)
+//                           (apt does it itself via Limit in the repo conf; the repo is made by
+//                           rel.cd create-new-repos, not by this job)
 //
 //   runnerImage(distro)  -> docker hub ref for the rbe runner (multi-arch, tag <distro>-master)
 //   withRBE { }          -> mints/rotates the oidc jwt, exports PSMDB_RBE_* into the container
@@ -152,21 +153,6 @@ if [ ${changed} = 1 ]; then
     rsync -avt --bwlimit=50000 --delete --progress --exclude=.nfs* --exclude=rsync-* --exclude=*.bak \\
         /srv/repo-copy/version 10.30.9.32:/www/repo.percona.com/htdocs/
 fi
-'''
-
-// new repo: sync2ProdAutoBuild rsyncs into <repo>/yum/<comp>/ and <repo>/apt/ on the
-// web host, and rsync won't create the missing <repo>/yum parent, so make it.
-// apt: reprepro conf from psmdb-90, with Limit set to KEEP so reprepro drops the
-// oldest version itself. both steps are no-ops once done.
-INIT_APT_SH = '''
-set -euo pipefail
-REPO=$1 KEEP=$2
-ssh 10.30.9.32 mkdir -p /www/repo.percona.com/htdocs/${REPO}/yum /www/repo.percona.com/htdocs/${REPO}/apt
-conf=/srv/repo-copy/${REPO}/apt/conf
-[ -f "${conf}/distributions" ] && { echo "${conf}/distributions exists"; exit 0; }
-mkdir -p "${conf}"
-sed -E "s/^Limit:.*/Limit: ${KEEP}/" /srv/repo-copy/psmdb-90/apt/conf/distributions > "${conf}/distributions"
-cat "${conf}/distributions"
 '''
 
 // downloads TESTING: tarball names are percona-server-mongodb-<ver>-<rel>-<flavour>, rel is
@@ -957,7 +943,6 @@ pipeline {
             }
             steps {
                 script {
-                    runOnRepoCi('init_apt.sh', INIT_APT_SH, "${PSMDB_REPO} ${KEEP_VERSIONS}")
                     // lock: the yum prune below takes the same lock. no-overwrite: a release is never pushed twice
                     sync2ProdAutoBuild(params.CLOUD, PSMDB_REPO, COMPONENT, true, true)
                 }
