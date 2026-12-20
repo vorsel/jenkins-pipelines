@@ -322,6 +322,94 @@ void cleanUpWS() {
     """
 }
 
+// pins commit, platforms, version and release for the whole run, and decides
+// whether a scheduled run has anything to do. kept out of pipeline {}: the
+// declarative closure compiles into one method and hits the jvm 64k limit.
+void resolveBuild() {
+    // pin the head commit once; every stage builds this one
+    String commit = sh(returnStdout: true, script: "git ls-remote --heads ${params.GIT_REPO} refs/heads/${params.GIT_BRANCH} | awk '{print \$1}'").trim()
+    if (!(commit ==~ /[0-9a-f]{40}/)) {
+        error("can't resolve ${params.GIT_BRANCH} on ${params.GIT_REPO}: '${commit}'")
+    }
+    env.PSMDB_BUILD_COMMIT = commit
+
+    List<String> platforms = params.PLATFORMS.tokenize(' ,')
+    if (platforms == ['all']) {
+        platforms = ALL_PLATFORMS
+    }
+    List<String> unknown = platforms.findAll { !ALL_PLATFORMS.contains(it) }
+    if (unknown || !platforms) {
+        error("bad PLATFORMS '${params.PLATFORMS}', known: ${ALL_PLATFORMS.join(' ')}")
+    }
+    env.PSMDB_BUILD_PLATFORMS = platforms.join(' ')
+    // the prune scripts take KEEP as is; 0 would remove everything
+    if (!(params.KEEP_VERSIONS.trim() ==~ /[1-9]\d*/)) {
+        error("KEEP_VERSIONS must be 1 or more: '${params.KEEP_VERSIONS}'")
+    }
+
+    String version = params.PSMDB_VERSION.trim()
+    if (!version) {
+        String raw = params.GIT_REPO.replaceAll('github.com', 'raw.githubusercontent.com').replaceAll(/\.git$/, '')
+        version = sh(returnStdout: true, script: """
+            set -o pipefail
+            curl -fsSL ${raw}/${commit}/.bazelrc.target_mongo_version | sed -nE 's/.*--define=MONGO_VERSION=([0-9]+\\.[0-9]+\\.[0-9]+).*/\\1/p'
+        """).trim()
+        if (!(version ==~ /\d+\.\d+\.\d+/)) {
+            error("can't read MONGO_VERSION from .bazelrc.target_mongo_version at ${commit}: '${version}'")
+        }
+    }
+    env.PSMDB_BUILD_VERSION = version
+    String release = params.PSMDB_RELEASE.trim()
+    if (!release) {
+        String day = sh(returnStdout: true, script: 'date -u +%Y%m%d').trim()
+        release = "0.${day}.${env.BUILD_NUMBER}.g${commit.substring(0, 7)}"
+    }
+    env.PSMDB_BUILD_RELEASE = release
+
+    env.BUILD_NEEDED = 'yes'
+    String schedule = params.SCHEDULE.trim()
+    if (schedule) {
+        withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', accessKeyVariable: 'AWS_ACCESS_KEY_ID', credentialsId: s3Stash(), secretKeyVariable: 'AWS_SECRET_ACCESS_KEY']]) {
+            // a missing state file (first run) means build
+            String last = sh(returnStdout: true, script: """
+                rm -f last_successful
+                AWS_RETRY_MODE=standard AWS_MAX_ATTEMPTS=10 aws s3 cp ${stateUrl(schedule)} last_successful ${s3Endpoint()} --cli-connect-timeout 60 --cli-read-timeout 120 >&2 || true
+                [ -f last_successful ] && cat last_successful || true
+            """).trim()
+            String lastCommit = propValue(last, 'COMMIT_ID')
+            long lastEpoch = Long.parseLong(propValue(last, 'EPOCH') ?: '0')
+            long now = Long.parseLong(sh(returnStdout: true, script: 'date -u +%s').trim())
+            // 6h slack so a timer firing a bit early still counts as a full interval
+            long minAge = Long.parseLong(params.MIN_INTERVAL_DAYS.trim() ?: '0')
+            if (lastCommit == commit) {
+                env.BUILD_NEEDED = 'no'
+                env.SKIP_REASON = "${schedule}: ${commit.substring(0, 7)} already built"
+            } else if (now - lastEpoch < minAge * 86400 - 6 * 3600) {
+                env.BUILD_NEEDED = 'no'
+                env.SKIP_REASON = "${schedule}: last green run is younger than ${minAge} days"
+            }
+        }
+    }
+    if (env.BUILD_NEEDED == 'yes') {
+        currentBuild.description = "${env.PSMDB_BUILD_VERSION}-${env.PSMDB_BUILD_RELEASE} [${env.PSMDB_BUILD_PLATFORMS}]" + (schedule ? " (${schedule})" : '')
+    } else {
+        currentBuild.description = "skipped, ${env.SKIP_REASON}"
+        currentBuild.result = 'NOT_BUILT'
+    }
+    echo "commit ${commit}, ${env.PSMDB_BUILD_VERSION}-${env.PSMDB_BUILD_RELEASE}, platforms: ${env.PSMDB_BUILD_PLATFORMS}, build needed: ${env.BUILD_NEEDED}"
+}
+
+// one platform stage: srpm/source_deb/source_tarball in, rpm/deb/tarball out
+void buildPlatform(String distro, String flag, String src, String dst, String stashPath) {
+    cleanUpWS()
+    unstash 'psmdb-properties'
+    popArtifactFolder(params.CLOUD, src, stashPath)
+    withRBE {
+        buildStage(runnerImage(distro), flag, true)
+    }
+    pushArtifactFolder(params.CLOUD, dst, stashPath)
+}
+
 def AWS_STASH_PATH
 
 pipeline {
@@ -406,79 +494,7 @@ pipeline {
     stages {
         stage('Resolve version') {
             steps {
-                script {
-                    // pin the head commit once; every stage builds this one
-                    String commit = sh(returnStdout: true, script: "git ls-remote --heads ${params.GIT_REPO} refs/heads/${params.GIT_BRANCH} | awk '{print \$1}'").trim()
-                    if (!(commit ==~ /[0-9a-f]{40}/)) {
-                        error("can't resolve ${params.GIT_BRANCH} on ${params.GIT_REPO}: '${commit}'")
-                    }
-                    env.PSMDB_BUILD_COMMIT = commit
-
-                    List<String> platforms = params.PLATFORMS.tokenize(' ,')
-                    if (platforms == ['all']) {
-                        platforms = ALL_PLATFORMS
-                    }
-                    List<String> unknown = platforms.findAll { !ALL_PLATFORMS.contains(it) }
-                    if (unknown || !platforms) {
-                        error("bad PLATFORMS '${params.PLATFORMS}', known: ${ALL_PLATFORMS.join(' ')}")
-                    }
-                    env.PSMDB_BUILD_PLATFORMS = platforms.join(' ')
-                    // the prune scripts take KEEP as is; 0 would remove everything
-                    if (!(params.KEEP_VERSIONS.trim() ==~ /[1-9]\d*/)) {
-                        error("KEEP_VERSIONS must be 1 or more: '${params.KEEP_VERSIONS}'")
-                    }
-
-                    String version = params.PSMDB_VERSION.trim()
-                    if (!version) {
-                        String raw = params.GIT_REPO.replaceAll('github.com', 'raw.githubusercontent.com').replaceAll(/\.git$/, '')
-                        version = sh(returnStdout: true, script: """
-                            set -o pipefail
-                            curl -fsSL ${raw}/${commit}/.bazelrc.target_mongo_version | sed -nE 's/.*--define=MONGO_VERSION=([0-9]+\\.[0-9]+\\.[0-9]+).*/\\1/p'
-                        """).trim()
-                        if (!(version ==~ /\d+\.\d+\.\d+/)) {
-                            error("can't read MONGO_VERSION from .bazelrc.target_mongo_version at ${commit}: '${version}'")
-                        }
-                    }
-                    env.PSMDB_BUILD_VERSION = version
-                    String release = params.PSMDB_RELEASE.trim()
-                    if (!release) {
-                        String day = sh(returnStdout: true, script: 'date -u +%Y%m%d').trim()
-                        release = "0.${day}.${env.BUILD_NUMBER}.g${commit.substring(0, 7)}"
-                    }
-                    env.PSMDB_BUILD_RELEASE = release
-
-                    env.BUILD_NEEDED = 'yes'
-                    String schedule = params.SCHEDULE.trim()
-                    if (schedule) {
-                        withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', accessKeyVariable: 'AWS_ACCESS_KEY_ID', credentialsId: s3Stash(), secretKeyVariable: 'AWS_SECRET_ACCESS_KEY']]) {
-                            // a missing state file (first run) means build
-                            String last = sh(returnStdout: true, script: """
-                                rm -f last_successful
-                                AWS_RETRY_MODE=standard AWS_MAX_ATTEMPTS=10 aws s3 cp ${stateUrl(schedule)} last_successful ${s3Endpoint()} --cli-connect-timeout 60 --cli-read-timeout 120 >&2 || true
-                                [ -f last_successful ] && cat last_successful || true
-                            """).trim()
-                            String lastCommit = propValue(last, 'COMMIT_ID')
-                            long lastEpoch = Long.parseLong(propValue(last, 'EPOCH') ?: '0')
-                            long now = Long.parseLong(sh(returnStdout: true, script: 'date -u +%s').trim())
-                            // 6h slack so a timer firing a bit early still counts as a full interval
-                            long minAge = Long.parseLong(params.MIN_INTERVAL_DAYS.trim() ?: '0')
-                            if (lastCommit == commit) {
-                                env.BUILD_NEEDED = 'no'
-                                env.SKIP_REASON = "${schedule}: ${commit.substring(0, 7)} already built"
-                            } else if (now - lastEpoch < minAge * 86400 - 6 * 3600) {
-                                env.BUILD_NEEDED = 'no'
-                                env.SKIP_REASON = "${schedule}: last green run is younger than ${minAge} days"
-                            }
-                        }
-                    }
-                    if (env.BUILD_NEEDED == 'yes') {
-                        currentBuild.description = "${env.PSMDB_BUILD_VERSION}-${env.PSMDB_BUILD_RELEASE} [${env.PSMDB_BUILD_PLATFORMS}]" + (schedule ? " (${schedule})" : '')
-                    } else {
-                        currentBuild.description = "skipped, ${env.SKIP_REASON}"
-                        currentBuild.result = 'NOT_BUILT'
-                    }
-                    echo "commit ${commit}, ${env.PSMDB_BUILD_VERSION}-${env.PSMDB_BUILD_RELEASE}, platforms: ${env.PSMDB_BUILD_PLATFORMS}, build needed: ${env.BUILD_NEEDED}"
-                }
+                resolveBuild()
             }
         }
         stage('Create PSMDB source tarball') {
@@ -587,15 +603,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb' : 'docker-x64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "srpm/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('oraclelinux-8'), "--build_rpm=1", true)
-                            }
-                        }
-                        pushArtifactFolder(params.CLOUD, "rpm/", AWS_STASH_PATH)
+                        buildPlatform('oraclelinux-8', '--build_rpm=1', 'srpm/', 'rpm/', AWS_STASH_PATH)
                     }
                 }
                 stage('Oracle Linux 8(aarch64)') {
@@ -607,15 +615,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb-aarch64' : 'docker-aarch64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "srpm/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('oraclelinux-8'), "--build_rpm=1", true)
-                            }
-                        }
-                        pushArtifactFolder(params.CLOUD, "rpm/", AWS_STASH_PATH)
+                        buildPlatform('oraclelinux-8', '--build_rpm=1', 'srpm/', 'rpm/', AWS_STASH_PATH)
                     }
                 }
                 stage('Oracle Linux 9(x86_64)') {
@@ -627,15 +627,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb' : 'docker-x64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "srpm/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('oraclelinux-9'), "--build_rpm=1", true)
-                            }
-                        }
-                        pushArtifactFolder(params.CLOUD, "rpm/", AWS_STASH_PATH)
+                        buildPlatform('oraclelinux-9', '--build_rpm=1', 'srpm/', 'rpm/', AWS_STASH_PATH)
                     }
                 }
                 stage('Oracle Linux 9(aarch64)') {
@@ -647,15 +639,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb-aarch64' : 'docker-aarch64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "srpm/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('oraclelinux-9'), "--build_rpm=1", true)
-                            }
-                        }
-                        pushArtifactFolder(params.CLOUD, "rpm/", AWS_STASH_PATH)
+                        buildPlatform('oraclelinux-9', '--build_rpm=1', 'srpm/', 'rpm/', AWS_STASH_PATH)
                     }
                 }
                 stage('Oracle Linux 10(x86_64)') {
@@ -667,15 +651,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb' : 'docker-x64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "srpm/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('oraclelinux-10'), "--build_rpm=1", true)
-                            }
-                        }
-                        pushArtifactFolder(params.CLOUD, "rpm/", AWS_STASH_PATH)
+                        buildPlatform('oraclelinux-10', '--build_rpm=1', 'srpm/', 'rpm/', AWS_STASH_PATH)
                     }
                 }
                 stage('Oracle Linux 10(aarch64)') {
@@ -687,15 +663,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb-aarch64' : 'docker-aarch64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "srpm/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('oraclelinux-10'), "--build_rpm=1", true)
-                            }
-                        }
-                        pushArtifactFolder(params.CLOUD, "rpm/", AWS_STASH_PATH)
+                        buildPlatform('oraclelinux-10', '--build_rpm=1', 'srpm/', 'rpm/', AWS_STASH_PATH)
                     }
                 }
                 stage('Amazon Linux 2023(x86_64)') {
@@ -707,15 +675,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb' : 'docker-x64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "srpm/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('amazonlinux-2023'), "--build_rpm=1", true)
-                            }
-                        }
-                        pushArtifactFolder(params.CLOUD, "rpm/", AWS_STASH_PATH)
+                        buildPlatform('amazonlinux-2023', '--build_rpm=1', 'srpm/', 'rpm/', AWS_STASH_PATH)
                     }
                 }
                 stage('Amazon Linux 2023(aarch64)') {
@@ -727,15 +687,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb-aarch64' : 'docker-aarch64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "srpm/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('amazonlinux-2023'), "--build_rpm=1", true)
-                            }
-                        }
-                        pushArtifactFolder(params.CLOUD, "rpm/", AWS_STASH_PATH)
+                        buildPlatform('amazonlinux-2023', '--build_rpm=1', 'srpm/', 'rpm/', AWS_STASH_PATH)
                     }
                 }
                 stage('Ubuntu Jammy(22.04)(x86_64)') {
@@ -747,15 +699,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb' : 'docker-x64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "source_deb/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('ubuntu-jammy'), "--build_deb=1", true)
-                            }
-                        }
-                        pushArtifactFolder(params.CLOUD, "deb/", AWS_STASH_PATH)
+                        buildPlatform('ubuntu-jammy', '--build_deb=1', 'source_deb/', 'deb/', AWS_STASH_PATH)
                     }
                 }
                 stage('Ubuntu Jammy(22.04)(aarch64)') {
@@ -767,15 +711,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb-aarch64' : 'docker-aarch64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "source_deb/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('ubuntu-jammy'), "--build_deb=1", true)
-                            }
-                        }
-                        pushArtifactFolder(params.CLOUD, "deb/", AWS_STASH_PATH)
+                        buildPlatform('ubuntu-jammy', '--build_deb=1', 'source_deb/', 'deb/', AWS_STASH_PATH)
                     }
                 }
                 stage('Ubuntu Noble(24.04)(x86_64)') {
@@ -787,15 +723,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb' : 'docker-x64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "source_deb/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('ubuntu-noble'), "--build_deb=1", true)
-                            }
-                        }
-                        pushArtifactFolder(params.CLOUD, "deb/", AWS_STASH_PATH)
+                        buildPlatform('ubuntu-noble', '--build_deb=1', 'source_deb/', 'deb/', AWS_STASH_PATH)
                     }
                 }
                 stage('Ubuntu Noble(24.04)(aarch64)') {
@@ -807,15 +735,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb-aarch64' : 'docker-aarch64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "source_deb/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('ubuntu-noble'), "--build_deb=1", true)
-                            }
-                        }
-                        pushArtifactFolder(params.CLOUD, "deb/", AWS_STASH_PATH)
+                        buildPlatform('ubuntu-noble', '--build_deb=1', 'source_deb/', 'deb/', AWS_STASH_PATH)
                     }
                 }
                 stage('Ubuntu Resolute(26.04)(x86_64)') {
@@ -827,15 +747,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb' : 'docker-x64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "source_deb/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('ubuntu-resolute'), "--build_deb=1", true)
-                            }
-                        }
-                        pushArtifactFolder(params.CLOUD, "deb/", AWS_STASH_PATH)
+                        buildPlatform('ubuntu-resolute', '--build_deb=1', 'source_deb/', 'deb/', AWS_STASH_PATH)
                     }
                 }
                 stage('Ubuntu Resolute(26.04)(aarch64)') {
@@ -847,15 +759,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb-aarch64' : 'docker-aarch64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "source_deb/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('ubuntu-resolute'), "--build_deb=1", true)
-                            }
-                        }
-                        pushArtifactFolder(params.CLOUD, "deb/", AWS_STASH_PATH)
+                        buildPlatform('ubuntu-resolute', '--build_deb=1', 'source_deb/', 'deb/', AWS_STASH_PATH)
                     }
                 }
                 stage('Debian Bookworm(12)(x86_64)') {
@@ -867,15 +771,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb' : 'docker-x64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "source_deb/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('debian-bookworm'), "--build_deb=1", true)
-                            }
-                        }
-                        pushArtifactFolder(params.CLOUD, "deb/", AWS_STASH_PATH)
+                        buildPlatform('debian-bookworm', '--build_deb=1', 'source_deb/', 'deb/', AWS_STASH_PATH)
                     }
                 }
                 stage('Debian Trixie(13)(x86_64)') {
@@ -887,15 +783,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb' : 'docker-x64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "source_deb/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('debian-trixie'), "--build_deb=1", true)
-                            }
-                        }
-                        pushArtifactFolder(params.CLOUD, "deb/", AWS_STASH_PATH)
+                        buildPlatform('debian-trixie', '--build_deb=1', 'source_deb/', 'deb/', AWS_STASH_PATH)
                     }
                 }
                 stage('Debian Trixie(13)(aarch64)') {
@@ -907,15 +795,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb-aarch64' : 'docker-aarch64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "source_deb/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('debian-trixie'), "--build_deb=1", true)
-                            }
-                        }
-                        pushArtifactFolder(params.CLOUD, "deb/", AWS_STASH_PATH)
+                        buildPlatform('debian-trixie', '--build_deb=1', 'source_deb/', 'deb/', AWS_STASH_PATH)
                     }
                 }
                 stage('Oracle Linux 8 binary tarball(glibc2.28)') {
@@ -927,15 +807,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb' : 'docker-x64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "source_tarball/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('oraclelinux-8'), "--build_tarball=1", true)
-                                pushArtifactFolder(params.CLOUD, "tarball/", AWS_STASH_PATH)
-                            }
-                        }
+                        buildPlatform('oraclelinux-8', '--build_tarball=1', 'source_tarball/', 'tarball/', AWS_STASH_PATH)
                     }
                 }
                 stage('Oracle Linux 9 binary tarball(glibc2.34)') {
@@ -947,15 +819,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb' : 'docker-x64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "source_tarball/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('oraclelinux-9'), "--build_tarball=1", true)
-                                pushArtifactFolder(params.CLOUD, "tarball/", AWS_STASH_PATH)
-                            }
-                        }
+                        buildPlatform('oraclelinux-9', '--build_tarball=1', 'source_tarball/', 'tarball/', AWS_STASH_PATH)
                     }
                 }
                 stage('Oracle Linux 10 binary tarball(glibc2.39)') {
@@ -967,15 +831,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb' : 'docker-x64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "source_tarball/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('oraclelinux-10'), "--build_tarball=1", true)
-                                pushArtifactFolder(params.CLOUD, "tarball/", AWS_STASH_PATH)
-                            }
-                        }
+                        buildPlatform('oraclelinux-10', '--build_tarball=1', 'source_tarball/', 'tarball/', AWS_STASH_PATH)
                     }
                 }
                 stage('Amazon Linux 2023 binary tarball(glibc2.34)') {
@@ -987,15 +843,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb' : 'docker-x64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "source_tarball/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('amazonlinux-2023'), "--build_tarball=1", true)
-                                pushArtifactFolder(params.CLOUD, "tarball/", AWS_STASH_PATH)
-                            }
-                        }
+                        buildPlatform('amazonlinux-2023', '--build_tarball=1', 'source_tarball/', 'tarball/', AWS_STASH_PATH)
                     }
                 }
                 stage('Ubuntu Jammy(22.04) binary tarball(glibc2.35)') {
@@ -1007,15 +855,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb' : 'docker-x64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "source_tarball/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('ubuntu-jammy'), "--build_tarball=1", true)
-                                pushArtifactFolder(params.CLOUD, "tarball/", AWS_STASH_PATH)
-                            }
-                        }
+                        buildPlatform('ubuntu-jammy', '--build_tarball=1', 'source_tarball/', 'tarball/', AWS_STASH_PATH)
                     }
                 }
                 stage('Ubuntu Noble(24.04) binary tarball(glibc2.39)') {
@@ -1027,15 +867,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb' : 'docker-x64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "source_tarball/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('ubuntu-noble'), "--build_tarball=1", true)
-                                pushArtifactFolder(params.CLOUD, "tarball/", AWS_STASH_PATH)
-                            }
-                        }
+                        buildPlatform('ubuntu-noble', '--build_tarball=1', 'source_tarball/', 'tarball/', AWS_STASH_PATH)
                     }
                 }
                 stage('Ubuntu Resolute(26.04) binary tarball(glibc2.43)') {
@@ -1047,15 +879,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb' : 'docker-x64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "source_tarball/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('ubuntu-resolute'), "--build_tarball=1", true)
-                                pushArtifactFolder(params.CLOUD, "tarball/", AWS_STASH_PATH)
-                            }
-                        }
+                        buildPlatform('ubuntu-resolute', '--build_tarball=1', 'source_tarball/', 'tarball/', AWS_STASH_PATH)
                     }
                 }
                 stage('Debian Bookworm(12) binary tarball(glibc2.36)') {
@@ -1067,15 +891,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb' : 'docker-x64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "source_tarball/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('debian-bookworm'), "--build_tarball=1", true)
-                                pushArtifactFolder(params.CLOUD, "tarball/", AWS_STASH_PATH)
-                            }
-                        }
+                        buildPlatform('debian-bookworm', '--build_tarball=1', 'source_tarball/', 'tarball/', AWS_STASH_PATH)
                     }
                 }
                 stage('Debian Trixie(13) binary tarball(glibc2.41)') {
@@ -1087,15 +903,7 @@ pipeline {
                         label params.CLOUD == 'AWS' ? 'docker-64gb' : 'docker-x64'
                     }
                     steps {
-                        cleanUpWS()
-                        unstash 'psmdb-properties'
-                        popArtifactFolder(params.CLOUD, "source_tarball/", AWS_STASH_PATH)
-                        withRBE {
-                            script {
-                                buildStage(runnerImage('debian-trixie'), "--build_tarball=1", true)
-                                pushArtifactFolder(params.CLOUD, "tarball/", AWS_STASH_PATH)
-                            }
-                        }
+                        buildPlatform('debian-trixie', '--build_tarball=1', 'source_tarball/', 'tarball/', AWS_STASH_PATH)
                     }
                 }
             }
